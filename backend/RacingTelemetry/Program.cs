@@ -1,72 +1,91 @@
 using System.IO.MemoryMappedFiles;
-using R3E.DataDefinitions; // Проверь, какой namespace в файле R3E.cs
 using System.Runtime.InteropServices;
 using R3E;
+using Fleck;
+using System.Text.Json;
+using System.Diagnostics;
 
+var clients = new List<IWebSocketConnection>();
+var server = new WebSocketServer("ws://0.0.0.0:8081");
 
-float prevSpeed = -1f;
-int prevGear = -2; // -2, чтобы отличать от нейтрали (-1)
-
-string prevTrackName = "";
-string prevTireFront = "";
-string prevTireRear = "";
-while (true)
+server.Start(socket =>
 {
-    try
+    socket.OnOpen = () => { Console.WriteLine("Клиент подключился!"); clients.Add(socket); };
+    socket.OnClose = () => { Console.WriteLine("Клиент отключился!"); clients.Remove(socket); };
+    socket.OnError = (ex) => Console.WriteLine($"Ошибка WebSocket: {ex.Message}");
+});
+
+// Выделяем буфер один раз — не аллоцируем каждый цикл
+int structSize = Marshal.SizeOf<R3E.DataDefinitions.Shared>();
+byte[] buffer = new byte[structSize];
+GCHandle handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+
+// Для точного таймера вместо Thread.Sleep
+var stopwatch = Stopwatch.StartNew();
+long targetMs = 0;
+const int intervalMs = 16; // ~60fps
+
+try
+{
+    while (true)
     {
-        using (var mmf = MemoryMappedFile.OpenExisting("$R3E"))
-        {   
-            // 1. Создаем аксессор, через который будем лезть в память
-            using (var accessor = mmf.CreateViewAccessor())
+        // Точный таймер: ждём до следующего фрейма
+        targetMs += intervalMs;
+        long waitMs = targetMs - stopwatch.ElapsedMilliseconds;
+        if (waitMs > 1) Thread.Sleep((int)waitMs - 1);
+        while (stopwatch.ElapsedMilliseconds < targetMs) { /* spin wait последние <1ms */ }
+
+        if (clients.Count == 0) continue;
+
+        try
+        {
+            using var mmf = MemoryMappedFile.OpenExisting("$R3E");
+            using var accessor = mmf.CreateViewAccessor();
+
+            accessor.ReadArray(0, buffer, 0, structSize);
+
+            var data = Marshal.PtrToStructure<R3E.DataDefinitions.Shared>(handle.AddrOfPinnedObject());
+
+            string tireFront = TelemetryConverter.GetTireCompoundName(data.TireTypeFront, data.TireSubtypeFront);
+            string tireRear = TelemetryConverter.GetTireCompoundName(data.TireTypeRear, data.TireSubtypeRear);
+            float frontRightTemp = (data.TireTemp.FrontRight.CurrentTemp.Left +
+                                    data.TireTemp.FrontRight.CurrentTemp.Center +
+                                    data.TireTemp.FrontRight.CurrentTemp.Right) / 3f;
+
+            var telemetry = new
             {
-                // 2. Считаем размер структуры и готовим буфер
-                int size = Marshal.SizeOf(typeof(R3E.DataDefinitions.Shared));
-                byte[] buffer = new byte[size];
+                SpeedKmh = data.CarSpeed * 3.6f,
+                EngineRpm = data.EngineRps * 60 / (2 * Math.PI),
+                MaxEngineRpm = data.MaxEngineRps * 60 / (2 * Math.PI),
+                Gear = data.Gear,
+                TireFront = tireFront,
+                TireRear = tireRear,
+                FrontRightTireTemp = frontRightTemp
+            };
 
-                // 3. Читаем "сырые" байты из памяти в наш буфер
-                accessor.ReadArray(0, buffer, 0, size);
+            string json = JsonSerializer.Serialize(telemetry);
 
-                // 4. Магия маршалинга: превращаем байты в красивую структуру
-                GCHandle handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
-                R3E.DataDefinitions.Shared data;
-                try
+            // Отправляем асинхронно, не блокируя цикл
+            foreach (var client in clients.ToList())
+            {
+                _ = Task.Run(() =>
                 {
-                    data = (R3E.DataDefinitions.Shared)Marshal.PtrToStructure(
-                        handle.AddrOfPinnedObject(), 
-                        typeof(R3E.DataDefinitions.Shared)
-                    );
-                }
-                finally
-                {
-                    handle.Free();
-                }
-                // 5. Выводим данные
-                string currentTireFront = TelemetryConverter.GetTireCompoundName(data.TireTypeFront, data.TireSubtypeFront);
-                string currentTireRear = TelemetryConverter.GetTireCompoundName(data.TireTypeRear, data.TireSubtypeRear);
-                Console.Clear();
-                Console.WriteLine("=== RaceRoom Telemetry ===");
-                if (currentTireFront != prevTireFront || currentTireRear != prevTireRear)
-                    {
-                        Console.WriteLine($"Тип передних шин: {currentTireFront}, Тип задних шин: {currentTireRear}   ");
-                        prevTireFront = currentTireFront;
-                        prevTireRear = currentTireRear;
-                    }
-                else                {
-                    Console.WriteLine($"Тип передних шин: {currentTireFront}, Тип задних шин: {currentTireRear}   ");
-                }
-                Console.WriteLine($"Скорость: {data.CarSpeed * 3.6:F1} км/ч");
-                Console.WriteLine($"Обороты: {data.EngineRps * 60 / (2 * Math.PI):F0} RPM");
+                    try { client.Send(json); }
+                    catch { clients.Remove(client); }
+                });
             }
         }
+        catch (FileNotFoundException)
+        {
+            // Игра не запущена — молчим, не спамим консоль
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Ошибка: {ex.Message}");
+        }
     }
-    catch (FileNotFoundException)
-    {
-        Console.WriteLine("Жду запуска игры и выхода на трассу...");
-    }
-    catch (Exception ex)
-    {
-        Console.WriteLine($"Ошибка: {ex.Message}");
-    }
-
-    Thread.Sleep(100); // Чтобы консоль не мерцала слишком дико
+}
+finally
+{
+    handle.Free();
 }
